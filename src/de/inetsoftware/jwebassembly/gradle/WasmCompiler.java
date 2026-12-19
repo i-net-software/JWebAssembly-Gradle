@@ -1,5 +1,5 @@
 /*
- * Copyright 2018 - 2022 Volker Berlin (i-net software)
+ * Copyright 2018 - 2026 Volker Berlin (i-net software)
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,212 +16,172 @@
 package de.inetsoftware.jwebassembly.gradle;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.net.URLClassLoader;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Map;
+import java.util.Collection;
+import java.util.List;
+import java.util.logging.Level;
 
-import javax.annotation.Nonnull;
-
-import org.gradle.api.Project;
-import org.gradle.api.artifacts.Configuration;
-import org.gradle.api.logging.LogLevel;
-import org.gradle.api.tasks.TaskExecutionException;
+import org.gradle.api.GradleException;
+import org.gradle.api.logging.Logger;
 
 /**
- * A wrapper to the downloaded JWebAssembly via reflection.
- * 
+ * A wrapper to the downloaded JWebAssembly compiler via reflection. The compiler is loaded in its own class loader so
+ * that any compiler version can be used.
+ *
  * @author Volker Berlin
  */
-class WasmCompiler {
+class WasmCompiler implements AutoCloseable {
 
-    private URLClassLoader classLoader;
+    private final URLClassLoader classLoader;
 
-    private Class<?> jWebAssemblyClass;
+    private final Logger         logger;
 
-    private Method   addFile;
+    private final Class<?>       jWebAssemblyClass;
 
-    private Method   compileToBinary;
-
-    private Method   compileToText;
-
-    private Method   setProperty;
-
-    private Method   addLibrary;
-
-    private WasmTask task;
-
-    private Object   instance;
+    private final Object         instance;
 
     /**
-     * Create a new instance of the compiler. To download the right version this must occur lazy after the
-     * configuration.
-     * 
-     * @param task
-     *            current task with configuration
+     * Load the compiler.
+     *
+     * @param compilerClasspath
+     *            the compiler jar file and its dependencies
+     * @param logger
+     *            the logger of the task
      */
-    WasmCompiler( WasmTask task ) {
-        this.task = task;
+    WasmCompiler( Collection<File> compilerClasspath, Logger logger ) {
+        this.logger = logger;
+        List<URL> urls = new ArrayList<>();
         try {
-            instance = getCompilerClass( task ).newInstance();
-        } catch( Exception ex ) {
-            throw new TaskExecutionException( task, ex );
-        }
-    }
-
-    /**
-     * Get the class from JWebAssembly.
-     */
-    private Class<?> getCompilerClass( WasmTask task ) throws Exception {
-        if( jWebAssemblyClass == null ) {
-            Project project = task.getProject();
-
-            String compilerDependency = task.getCompilerVersion();
-            if( compilerDependency == null || !compilerDependency.contains( ":" ) ) {
-                compilerDependency = "de.inetsoftware:jwebassembly-compiler:" + compilerDependency; 
-            }
-            project.getDependencies().add( WasmPlugin.CONFIGURATION_NAME, compilerDependency );
-            Configuration config = project.getConfigurations().getByName( WasmPlugin.CONFIGURATION_NAME );
-            ArrayList<URL> urls = new ArrayList<>();
-            for( File file : config.getFiles() ) {
-                task.getLogger().lifecycle( "\tcompiler: " + file.getName() );
+            for( File file : compilerClasspath ) {
+                logger.info( "\tcompiler: " + file.getName() );
                 urls.add( file.toURI().toURL() );
             }
-            classLoader = new URLClassLoader( urls.toArray( new URL[0] ) );
-
-            jWebAssemblyClass = classLoader.loadClass( "de.inetsoftware.jwebassembly.JWebAssembly" );
-
-            addFile = getMethod( "addFile", File.class );
-            compileToBinary = getMethod( "compileToBinary", File.class );
-            compileToText = getMethod( "compileToText", Appendable.class );
-            try {
-                setProperty = getMethod( "setProperty", String.class, String.class );
-            } catch( NoSuchMethodException e ) {
-                // ignore, method does not exist in version 0.1 of the compiler
-            }
-            try {
-                addLibrary = getMethod( "addLibrary", File.class );
-            } catch( NoSuchMethodException e ) {
-                // ignore, method does not exist in version 0.1 of the compiler
-            }
-            try {
-                java.util.logging.Logger wasmLogger = (java.util.logging.Logger)jWebAssemblyClass.getField( "LOGGER" ).get( null );
-                LogLevel level = task.getLogging().getLevel();
-                if( level != null ) {
-                    switch( level ) {
-                        case DEBUG:
-                            wasmLogger.setLevel( java.util.logging.Level.FINEST );
-                            break;
-                        case INFO:
-                            wasmLogger.setLevel( java.util.logging.Level.INFO );
-                            break;
-                        case WARN:
-                        case QUIET:
-                            wasmLogger.setLevel( java.util.logging.Level.WARNING );
-                            break;
-                        case ERROR:
-                            wasmLogger.setLevel( java.util.logging.Level.SEVERE );
-                            break;
-                    }
-                }
-                wasmLogger.fine( "\tcompiler: " + urls );
-            } catch( NoSuchFieldException e ) {
-                // ignore, method does not exist in version 0.1 of the compiler
-            }
-
+        } catch( IOException ex ) {
+            throw new GradleException( "Invalid compiler classpath: " + compilerClasspath, ex );
         }
-        return jWebAssemblyClass;
+        logger.debug( "\tcompiler: " + urls );
+        classLoader = new URLClassLoader( urls.toArray( new URL[0] ) );
+        try {
+            jWebAssemblyClass = classLoader.loadClass( "de.inetsoftware.jwebassembly.JWebAssembly" );
+            instance = jWebAssemblyClass.getConstructor().newInstance();
+        } catch( Exception ex ) {
+            close();
+            throw new GradleException( "Can not load the JWebAssembly compiler from: " + compilerClasspath, ex );
+        }
+        configureLogging();
     }
 
     /**
-     * Load a method via reflection for later use.
-     * 
+     * Map the Gradle log level to the logger of the compiler.
+     */
+    private void configureLogging() {
+        try {
+            java.util.logging.Logger wasmLogger = (java.util.logging.Logger)jWebAssemblyClass.getField( "LOGGER" ).get( null );
+            if( logger.isDebugEnabled() ) {
+                wasmLogger.setLevel( Level.FINEST );
+            } else if( logger.isInfoEnabled() ) {
+                wasmLogger.setLevel( Level.INFO );
+            } else if( !logger.isWarnEnabled() ) {
+                wasmLogger.setLevel( Level.SEVERE );
+            } else if( !logger.isLifecycleEnabled() ) {
+                wasmLogger.setLevel( Level.WARNING );
+            }
+        } catch( Exception ex ) {
+            // ignore, the field does not exist in version 0.1 of the compiler
+        }
+    }
+
+    /**
+     * Call a method of the compiler.
+     *
      * @param name
      *            the method name
      * @param parameterTypes
-     *            the parameters
-     * @return the requested method
+     *            the parameter types
+     * @param args
+     *            the arguments
      */
-    private Method getMethod( String name, Class<?>... parameterTypes ) throws Exception {
-        Method method = jWebAssemblyClass.getMethod( name, parameterTypes );
-        method.setAccessible( true );
-        return method;
+    private void invoke( String name, Class<?>[] parameterTypes, Object... args ) {
+        Method method;
+        try {
+            method = jWebAssemblyClass.getMethod( name, parameterTypes );
+        } catch( NoSuchMethodException ex ) {
+            throw new GradleException( "The used JWebAssembly compiler version does not support the method: " + name, ex );
+        }
+        try {
+            method.invoke( instance, args );
+        } catch( InvocationTargetException ex ) {
+            Throwable target = ex.getTargetException();
+            String msg = "WasmException".equals( target.getClass().getSimpleName() ) ? target.getMessage() : target.toString();
+            logger.error( "> WASM compile failed with: " + msg );
+            throw new GradleException( "WASM compile failed with: " + msg, target );
+        } catch( IllegalAccessException ex ) {
+            throw new GradleException( ex.toString(), ex );
+        }
     }
 
     /**
-     * Add a single file to the compiler.
-     * 
+     * Add a single class file or jar file to compile.
+     *
      * @param file
      *            the file
      */
-    void addFile( @Nonnull File file ) {
-        try {
-            addFile.invoke( instance, file );
-            task.getLogger().debug( "add file: " + file );
-        } catch( InvocationTargetException ex ) {
-            throw new TaskExecutionException( task, ex.getTargetException() );
-        } catch( Exception ex ) {
-            throw new TaskExecutionException( task, ex );
-        }
+    void addFile( File file ) {
+        logger.debug( "add file: " + file );
+        invoke( "addFile", new Class<?>[] { File.class }, file );
     }
 
     /**
      * Add a single file as library to the compiler.
-     * 
+     *
      * @param file
      *            the file
      */
-    void addLibrary( @Nonnull File file ) {
-        try {
-            if( addLibrary != null ) {
-                addLibrary.invoke( instance, file );
-                task.getLogger().debug( "add library: " + file );
-            }
-        } catch( InvocationTargetException ex ) {
-            throw new TaskExecutionException( task, ex.getTargetException() );
-        } catch( Exception ex ) {
-            throw new TaskExecutionException( task, ex );
-        }
+    void addLibrary( File file ) {
+        logger.debug( "add library: " + file );
+        invoke( "addLibrary", new Class<?>[] { File.class }, file );
     }
 
     /**
-     * Do the compiling to a wasm file.
+     * Set a property of the compiler.
+     *
+     * @param key
+     *            the key
+     * @param value
+     *            the value
      */
-    void compile() {
+    void setProperty( String key, String value ) {
+        logger.debug( "property: " + key + " = " + value );
+        invoke( "setProperty", new Class<?>[] { String.class, String.class }, key, value );
+    }
+
+    /**
+     * Do the compiling. The compiler write also the JavaScript glue code and the source map next to the output file.
+     *
+     * @param format
+     *            the output format
+     * @param output
+     *            the target file
+     */
+    void compile( OutputFormat format, File output ) {
+        String method = format == OutputFormat.Binary ? "compileToBinary" : "compileToText";
+        invoke( method, new Class<?>[] { File.class }, output );
+    }
+
+    /**
+     * Release the class loader of the compiler.
+     */
+    @Override
+    public void close() {
         try {
-            if( setProperty != null ) {
-                for( Map.Entry<String, String> entry : task.getProperties().entrySet() ) {
-                    setProperty.invoke( instance, entry.getKey(), entry.getValue() );
-                }
-            }
-            if( task.getFormat() == OutputFormat.Binary ) {
-                compileToBinary.invoke( instance, task.getArchiveFile().get().getAsFile() );
-            } else {
-                try (OutputStreamWriter output = new OutputStreamWriter( new FileOutputStream( task.getArchiveFile().get().getAsFile() ), StandardCharsets.UTF_8 )) {
-                    compileToText.invoke( instance, output );
-                }
-            }
-        } catch( InvocationTargetException ex ) {
-            Throwable targetException = ex.getTargetException();
-            String msg = "WasmException".equals( targetException.getClass().getSimpleName() ) ? targetException.getMessage() : targetException.toString();
-            task.getLogger().error( "> WASM compile failed with: " + msg );
-            throw new TaskExecutionException( task, targetException );
-        } catch( Exception ex ) {
-            throw new TaskExecutionException( task, ex );
-        } finally {
-            if( classLoader != null ) {
-                try {
-                    classLoader.close();
-                } catch( IOException ex ) {
-                    // ignore
-                }
-            }
+            classLoader.close();
+        } catch( IOException ex ) {
+            // ignore
         }
     }
 }

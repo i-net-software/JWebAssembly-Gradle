@@ -1,5 +1,5 @@
 /*
- * Copyright 2018 - 2022 Volker Berlin (i-net software)
+ * Copyright 2018 - 2026 Volker Berlin (i-net software)
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,90 +16,260 @@
 package de.inetsoftware.jwebassembly.gradle;
 
 import java.io.File;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
+import javax.inject.Inject;
+
+import org.gradle.api.DefaultTask;
+import org.gradle.api.file.ConfigurableFileCollection;
+import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.file.FileCollection;
-import org.gradle.api.internal.file.CopyActionProcessingStreamAction;
-import org.gradle.api.internal.file.copy.CopyAction;
-import org.gradle.api.internal.file.copy.CopyActionProcessingStream;
-import org.gradle.api.internal.file.copy.FileCopyDetailsInternal;
-import org.gradle.api.tasks.CompileClasspath;
+import org.gradle.api.file.RegularFile;
+import org.gradle.api.file.RegularFileProperty;
+import org.gradle.api.model.ObjectFactory;
+import org.gradle.api.provider.Property;
+import org.gradle.api.provider.Provider;
+import org.gradle.api.tasks.Classpath;
+import org.gradle.api.tasks.ClasspathNormalizer;
+import org.gradle.api.tasks.IgnoreEmptyDirectories;
 import org.gradle.api.tasks.Input;
-import org.gradle.api.tasks.WorkResult;
-import org.gradle.api.tasks.WorkResults;
-import org.gradle.api.tasks.bundling.AbstractArchiveTask;
+import org.gradle.api.tasks.InputFiles;
+import org.gradle.api.tasks.Internal;
+import org.gradle.api.tasks.OutputFile;
+import org.gradle.api.tasks.PathSensitive;
+import org.gradle.api.tasks.PathSensitivity;
+import org.gradle.api.tasks.SkipWhenEmpty;
+import org.gradle.api.tasks.TaskAction;
 
 /**
- * The wasm task.
- * 
+ * The wasm task. It compiles class files to a WebAssembly module (*.wasm or *.wat) with the JavaScript glue code
+ * (*.wasm.js) and an optional source map (*.wasm.map).
+ *
  * @author Volker Berlin
  */
-public class WasmTask extends AbstractArchiveTask {
+public class WasmTask extends DefaultTask {
 
-    private String       compilerVersion = "+";
+    private final ConfigurableFileCollection source;
 
-    private OutputFormat format;
+    private final ConfigurableFileCollection classpath;
 
-    private final Map<String,String> props = new HashMap<>();
+    private final ConfigurableFileCollection compilerClasspath;
 
-    private FileCollection classpath;
+    private final Property<String>           compilerVersion;
+
+    private final Property<OutputFormat>     format;
+
+    private final Map<String, String>        props = new HashMap<>();
+
+    private final DirectoryProperty          destinationDirectory;
+
+    private final Property<String>           archiveBaseName;
+
+    private final Property<String>           archiveAppendix;
+
+    private final Property<String>           archiveVersion;
+
+    private final Property<String>           archiveClassifier;
+
+    private final Property<String>           archiveExtension;
+
+    private final Property<String>           archiveFileName;
+
+    private final RegularFileProperty        archiveFile;
+
+    private final RegularFileProperty        javaScriptFile;
+
+    private final RegularFileProperty        sourceMapFile;
 
     /**
      * Create instance and set initial values.
+     *
+     * @param objects
+     *            the factory for the properties
      */
-    public WasmTask() {
-        setFormat( OutputFormat.Binary );
+    @Inject
+    public WasmTask( ObjectFactory objects ) {
+        source = objects.fileCollection();
+        classpath = objects.fileCollection();
+        compilerClasspath = objects.fileCollection();
+        // internal input: a changed compiler must run the task again, but it is not part of the public API
+        getInputs().files( compilerClasspath ).withPropertyName( "compilerClasspath" ).withNormalizer( ClasspathNormalizer.class );
+        compilerVersion = objects.property( String.class ).convention( "+" );
+        format = objects.property( OutputFormat.class ).convention( OutputFormat.Binary );
+
+        destinationDirectory = objects.directoryProperty();
+        archiveBaseName = objects.property( String.class );
+        archiveAppendix = objects.property( String.class );
+        archiveVersion = objects.property( String.class );
+        archiveClassifier = objects.property( String.class );
+        archiveExtension = objects.property( String.class ).convention( format.map( f -> f == OutputFormat.Binary ? "wasm" : "wat" ) );
+        archiveFileName = objects.property( String.class ).convention( getProject().provider( this::defaultArchiveFileName ) );
+
+        // The output files are properties so that Gradle knows this task as their producer.
+        // The glue code and the source map are written next to the module. The source map is only written in some cases.
+        archiveFile = objects.fileProperty().value( destinationDirectory.file( archiveFileName ) );
+        archiveFile.disallowChanges();
+        javaScriptFile = objects.fileProperty().value( destinationDirectory.file( archiveFileName.map( name -> baseName( name ) + ".wasm.js" ) ) );
+        javaScriptFile.disallowChanges();
+        sourceMapFile = objects.fileProperty().value( destinationDirectory.file( archiveFileName.map( name -> baseName( name ) + ".wasm.map" ) ) );
+        sourceMapFile.disallowChanges();
     }
 
     /**
-     * Get the JWasmAssembler compiler version.
-     * 
+     * Calculate the default file name from its parts like the archive tasks: [baseName]-[appendix]-[version]-[classifier].[extension]
+     *
+     * @return the name
+     */
+    private String defaultArchiveFileName() {
+        StringBuilder name = new StringBuilder();
+        for( Property<String> part : Arrays.asList( archiveBaseName, archiveAppendix, archiveVersion, archiveClassifier ) ) {
+            String value = part.getOrNull();
+            if( value != null && !value.isEmpty() ) {
+                if( name.length() > 0 ) {
+                    name.append( '-' );
+                }
+                name.append( value );
+            }
+        }
+        String extension = archiveExtension.getOrNull();
+        if( extension != null && !extension.isEmpty() ) {
+            name.append( '.' ).append( extension );
+        }
+        return name.toString();
+    }
+
+    /**
+     * The class files, directories and jar files that should be compiled. Default is the output of the main source
+     * set.
+     *
+     * @return the source files
+     */
+    @InputFiles
+    @SkipWhenEmpty
+    @IgnoreEmptyDirectories
+    @PathSensitive( PathSensitivity.RELATIVE )
+    public ConfigurableFileCollection getSource() {
+        return source;
+    }
+
+    /**
+     * Adds files, directories or jar files that should be compiled. The parameters are evaluated as per
+     * {@link org.gradle.api.Project#files(Object...)}.
+     *
+     * @param paths
+     *            the files to add
+     * @return this
+     */
+    public WasmTask from( Object... paths ) {
+        source.from( paths );
+        return this;
+    }
+
+    /**
+     * The libraries which are used to find referenced classes. Only the used methods of the libraries are compiled.
+     * Default is the compile classpath of the main source set.
+     *
+     * @return The classpath.
+     */
+    @Classpath
+    public ConfigurableFileCollection getClasspath() {
+        return classpath;
+    }
+
+    /**
+     * Sets the classpath to use to compile the wasm file. This replace the current value.
+     *
+     * @param configuration
+     *            The classpath. Must not be null, but may be empty.
+     */
+    public void setClasspath( FileCollection configuration ) {
+        classpath.setFrom( configuration );
+    }
+
+    /**
+     * The resolved compiler with its dependencies, set by the plugin from the configuration "wasmCompiler". This is
+     * internal and not part of the public API. It is registered as input in the constructor.
+     *
+     * @return the compiler classpath
+     */
+    ConfigurableFileCollection compilerClasspath() {
+        return compilerClasspath;
+    }
+
+    /**
+     * The JWebAssembly compiler version. This can be value like '+', '0.4' or full Maven coordinates like
+     * 'com.github.i-net-software:jwebassembly:master-SNAPSHOT'. Default is '+'.
+     *
      * @return the current version
      */
     @Input
-    public String getCompilerVersion() {
+    public Property<String> getCompilerVersion() {
         return compilerVersion;
     }
 
     /**
-     * Set the JWasmAssembler compiler version. This can be value like '+', '0.1' or 'com.github.i-net-software:jwebassembly:master-SNAPSHOT'.
-     * 
+     * Set the JWebAssembly compiler version. This can be value like '+', '0.4' or full Maven coordinates like
+     * 'com.github.i-net-software:jwebassembly:master-SNAPSHOT'.
+     *
      * @param version
      *            the new version
      */
     public void setCompilerVersion( String version ) {
-        compilerVersion = version;
+        compilerVersion.set( version );
     }
 
     /**
-     * Get the output format.
-     * 
+     * Set the JWebAssembly compiler version as number. This is needed for the Groovy DSL: compilerVersion = 0.4
+     *
+     * @param version
+     *            the new version
+     */
+    public void setCompilerVersion( Number version ) {
+        compilerVersion.set( String.valueOf( version ) );
+    }
+
+    /**
+     * The output format, 'Binary' (*.wasm) or 'Text' (*.wat). Default is 'Binary'.
+     *
      * @return the current format
      */
     @Input
-    public OutputFormat getFormat() {
+    public Property<OutputFormat> getFormat() {
         return format;
     }
 
     /**
      * Set the compiler output format. Possible values are 'Binary' and 'Text'
-     * 
+     *
      * @param format
      *            the new format
      */
     public void setFormat( OutputFormat format ) {
-        this.format = format;
-        if( format == OutputFormat.Binary ) {
-            getArchiveExtension().set( "wasm" );
-        } else {
-            getArchiveExtension().set( "wat" ); // The .wast format is a superset of the .wat format that is intended for writing test scripts.
+        this.format.set( format );
+    }
+
+    /**
+     * Set the compiler output format. Possible values are 'Binary' and 'Text' (case insensitive). This is needed for
+     * the Groovy DSL: format = 'Text'
+     *
+     * @param format
+     *            the new format
+     */
+    public void setFormat( String format ) {
+        for( OutputFormat value : OutputFormat.values() ) {
+            if( value.name().equalsIgnoreCase( format ) ) {
+                this.format.set( value );
+                return;
+            }
         }
+        throw new IllegalArgumentException( "Unknown format '" + format + "'. Possible values are: " + Arrays.toString( OutputFormat.values() ) );
     }
 
     /**
      * Generates textual names for function types, globals, labels etc.
-     * 
+     *
      * @return true, if set
      */
     @Input
@@ -109,7 +279,7 @@ public class WasmTask extends AbstractArchiveTask {
 
     /**
      * Generates textual names for function types, globals, labels etc.
-     * 
+     *
      * @param debugNames
      *            new value
      */
@@ -119,7 +289,7 @@ public class WasmTask extends AbstractArchiveTask {
 
     /**
      * Get the source files location.
-     * 
+     *
      * @return current location
      */
     @Input
@@ -131,7 +301,7 @@ public class WasmTask extends AbstractArchiveTask {
     /**
      * Property for an absolute or relative path between the final wasm file location and the source files location.
      * If not empty it should end with a slash like "../../src/main/java/".
-     * 
+     *
      * @param sourceMapBase
      *            new value
      */
@@ -140,8 +310,9 @@ public class WasmTask extends AbstractArchiveTask {
     }
 
     /**
-     * Get all properties
-     * 
+     * Get all properties. The properties are passed unchanged to the compiler. See the compiler documentation of the
+     * used version for the available properties.
+     *
      * @return the properties container
      */
     @Input
@@ -151,18 +322,19 @@ public class WasmTask extends AbstractArchiveTask {
 
     /**
      * Get a property of the compiler
-     * 
+     *
      * @param key
      *            the name of the property
      * @return the property value
      */
     public String getProperty( String key ) {
-        return props.get( key );
+        Object value = props.get( key );
+        return value == null ? null : value.toString();
     }
 
     /**
      * Set a property for the compiler. See the compiler documentation of the used version for details.
-     * 
+     *
      * @param key
      *            the property key
      * @param value
@@ -177,54 +349,137 @@ public class WasmTask extends AbstractArchiveTask {
     }
 
     /**
-     * Returns the classpath to use to compile the wasm file.
+     * The directory where the module is written. Default is "build/distributions".
      *
-     * @return The classpath.
+     * @return the directory
      */
-    @CompileClasspath
-    public FileCollection getClasspath() {
-        return classpath;
+    @Internal
+    public DirectoryProperty getDestinationDirectory() {
+        return destinationDirectory;
     }
 
     /**
-     * Sets the classpath to use to compile the wasm file.
+     * The base name of the module file. Default is the archivesName of the project.
      *
-     * @param configuration
-     *            The classpath. Must not be null, but may be empty.
+     * @return the property
      */
-    public void setClasspath( FileCollection configuration ) {
-        this.classpath = configuration;
+    @Internal
+    public Property<String> getArchiveBaseName() {
+        return archiveBaseName;
     }
 
     /**
-     * {@inheritDoc}
+     * An optional appendix of the module file name.
+     *
+     * @return the property
      */
-    @Override
-    protected CopyAction createCopyAction() {
-        WasmCompiler compiler = new WasmCompiler( this );
+    @Internal
+    public Property<String> getArchiveAppendix() {
+        return archiveAppendix;
+    }
 
-        return new CopyAction() {
+    /**
+     * The version part of the module file name. Default is the project version.
+     *
+     * @return the property
+     */
+    @Internal
+    public Property<String> getArchiveVersion() {
+        return archiveVersion;
+    }
 
-            @Override
-            public WorkResult execute( CopyActionProcessingStream stream ) {
-                stream.process( new CopyActionProcessingStreamAction() {
+    /**
+     * An optional classifier of the module file name.
+     *
+     * @return the property
+     */
+    @Internal
+    public Property<String> getArchiveClassifier() {
+        return archiveClassifier;
+    }
 
-                    @Override
-                    public void processFile( FileCopyDetailsInternal details ) {
-                        if( !details.isDirectory() ) {
-                            compiler.addFile( details.getFile() );
-                        }
-                    }
+    /**
+     * The file extension. Default is 'wasm' for the binary format and 'wat' for the text format.
+     *
+     * @return the property
+     */
+    @Internal
+    public Property<String> getArchiveExtension() {
+        return archiveExtension;
+    }
 
-                } );
+    /**
+     * The file name of the module. Default is [baseName]-[appendix]-[version]-[classifier].[extension]
+     *
+     * @return the property
+     */
+    @Internal
+    public Property<String> getArchiveFileName() {
+        return archiveFileName;
+    }
 
-                for( File file : getClasspath().getFiles() ) {
-                    compiler.addLibrary( file );
-                }
+    /**
+     * The module file (*.wasm or *.wat).
+     *
+     * @return the file
+     */
+    @OutputFile
+    public Provider<RegularFile> getArchiveFile() {
+        return archiveFile;
+    }
 
-                compiler.compile();
-                return WorkResults.didWork( true );
+    /**
+     * The JavaScript glue code file (*.wasm.js) which must be loaded in the browser or Node.js to use the module.
+     *
+     * @return the file
+     */
+    @OutputFile
+    public Provider<RegularFile> getJavaScriptFile() {
+        return javaScriptFile;
+    }
+
+    /**
+     * The source map file (*.wasm.map). It is only written for the binary format with debug names.
+     *
+     * @return the file
+     */
+    @OutputFile
+    public Provider<RegularFile> getSourceMapFile() {
+        return sourceMapFile;
+    }
+
+    /**
+     * The file name without extension like the compiler calculates it.
+     *
+     * @param name
+     *            the file name
+     * @return the name without the last extension
+     */
+    private static String baseName( String name ) {
+        int idx = name.lastIndexOf( '.' );
+        return idx > 0 ? name.substring( 0, idx ) : name;
+    }
+
+    /**
+     * Run the compiler.
+     */
+    @TaskAction
+    public void compile() {
+        File output = getArchiveFile().get().getAsFile();
+        output.getParentFile().mkdirs();
+
+        try (WasmCompiler compiler = new WasmCompiler( compilerClasspath.getFiles(), getLogger() )) {
+            for( File file : source.getAsFileTree().getFiles() ) {
+                compiler.addFile( file );
             }
-        };
+            for( File file : classpath.getFiles() ) {
+                compiler.addLibrary( file );
+            }
+            // values can be any type in the Groovy DSL like: properties['DebugNames'] = true
+            for( Map.Entry<String, ?> entry : props.entrySet() ) {
+                compiler.setProperty( entry.getKey(), String.valueOf( entry.getValue() ) );
+            }
+            compiler.compile( format.get(), output );
+        }
     }
 }

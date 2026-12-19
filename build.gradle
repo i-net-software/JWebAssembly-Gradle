@@ -1,52 +1,64 @@
 plugins {
-  id "com.gradle.plugin-publish" version "0.21.0"
+    id 'java-gradle-plugin'
+    id 'maven-publish'
+    id 'eclipse'
+    id 'com.gradle.plugin-publish' version '1.3.1'
 }
 
+group = 'de.inetsoftware'
+version = '0.5'
 
-apply plugin: 'java-library'
-apply plugin: 'maven'
+base {
+    archivesName = 'jwebassembly-gradle'
+}
 
-group 'de.inetsoftware'
-archivesBaseName = 'jwebassembly-gradle'
-version = '0.4'
-sourceCompatibility = "1.8"
-targetCompatibility = "1.8"
-
-dependencies {
-    compile gradleApi()
+repositories {
+    mavenCentral()
 }
 
 sourceSets {
     main {
         java {
-            srcDir 'src'
+            srcDirs = ['src']
         }
         resources {
-            srcDir 'src'
+            srcDirs = []
+        }
+    }
+    functionalTest {
+        java {
+            srcDirs = ['test']
         }
     }
 }
 
-uploadArchives {
-    repositories {
-        mavenDeployer {
-            repository(url: uri('../repo'))
-        }
-    }
+dependencies {
+    functionalTestImplementation 'junit:junit:4.13.2'
 }
 
-// add the source codes for Eclipse for gradleApi(). You need to use a gradle distribution with "-all" like https://services.gradle.org/distributions/gradle-4.3-all.zip
-apply plugin: 'eclipse'
-import org.gradle.plugins.ide.eclipse.model.*
+java {
+    withSourcesJar()
+    withJavadocJar()
+    // for the IDE, the compiler use options.release
+    sourceCompatibility = JavaVersion.VERSION_1_8
+    targetCompatibility = JavaVersion.VERSION_1_8
+}
+
+// Eclipse: the Gradle API is also on the classpath of the functional tests. Eclipse keeps only the first entry of a
+// duplicate library and this is marked as test code, then the main code does not see the Gradle API.
+// Additional attach the sources of the Gradle API if you use a Gradle distribution with "-all".
 eclipse {
     classpath {
         file {
-            whenMerged {Classpath cp ->
-                String gradleHome = gradle.getGradleHomeDir().absolutePath.replace(File.separator, '/')
-                String gradleSrc = "${gradleHome}/src"
-                cp.entries.each {ClasspathEntry entry ->
-                    if ((entry in AbstractLibrary) && (entry.library.file.name.startsWith('gradle-'))) {
-                        entry.sourcePath = new org.gradle.plugins.ide.eclipse.model.internal.FileReferenceFactory().fromPath(gradleSrc)
+            whenMerged { cp ->
+                File gradleSrc = new File( gradle.gradleHomeDir, 'src' )
+                cp.entries.findAll { it instanceof org.gradle.plugins.ide.eclipse.model.Library }.each { lib ->
+                    String scopes = lib.entryAttributes['gradle_used_by_scope']
+                    if( scopes != null && scopes.split( ',' ).contains( 'main' ) ) {
+                        lib.entryAttributes.remove( 'test' )
+                    }
+                    if( gradleSrc.isDirectory() && lib.path.contains( 'generated-gradle-jars/gradle-api-' ) ) {
+                        lib.sourcePath = cp.fileReference( gradleSrc )
                     }
                 }
             }
@@ -54,20 +66,60 @@ eclipse {
     }
 }
 
-pluginBundle {
+// The plugin must run in Gradle 8 builds that use Java 8.
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    if( JavaVersion.current().isJava9Compatible() ) {
+        options.release = 8
+    } else {
+        sourceCompatibility = '1.8'
+        targetCompatibility = '1.8'
+    }
+}
+
+tasks.withType(Javadoc).configureEach {
+    options.encoding = 'UTF-8'
+    if( JavaVersion.current().isJava9Compatible() ) {
+        options.addBooleanOption('html5', true)
+    }
+}
+
+gradlePlugin {
     website = 'https://github.com/i-net-software/JWebAssembly-Gradle'
     vcsUrl = 'https://github.com/i-net-software/JWebAssembly-Gradle'
-    description = 'A Gradle plugin for the JWebAssembly compiler. A Java bytecode to WebAssembly converter. It produce the WASM and JavaScript file from your *.java, *.class and/or *.jar files.'
-    tags = ['jwebassembly', 'webassembly', 'wasm', 'java', 'bytecode', 'compile', 'converter', 'transpiler' ]
+    testSourceSets sourceSets.functionalTest
 
     plugins {
-        jwebassemblerPlugin {
+        jwebassemblyPlugin {
             id = 'de.inetsoftware.jwebassembly'
+            implementationClass = 'de.inetsoftware.jwebassembly.gradle.WasmPlugin'
             displayName = 'Gradle JWebAssembly plugin'
-            tags = ['jwebassembly', 'webassembly', 'wasm', 'java', 'bytecode', 'compile', 'converter', 'transpiler' ]
+            description = 'A Gradle plugin for the JWebAssembly compiler. A Java bytecode to WebAssembly converter. It produces the WASM and JavaScript files from your *.java, *.class and/or *.jar files.'
+            tags.set(['jwebassembly', 'webassembly', 'wasm', 'java', 'bytecode', 'compile', 'converter', 'transpiler'])
         }
     }
-    mavenCoordinates {
-        artifactId = archivesBaseName
+}
+
+def functionalTest = tasks.register('functionalTest', Test) {
+    description = 'Runs the functional tests with Gradle TestKit.'
+    group = 'verification'
+    testClassesDirs = sourceSets.functionalTest.output.classesDirs
+    classpath = sourceSets.functionalTest.runtimeClasspath
+    // optional: test against another Gradle version, e.g. -PtestGradleVersion=7.6.4
+    if( project.hasProperty('testGradleVersion') ) {
+        systemProperty 'testGradleVersion', project.property('testGradleVersion')
+    }
+}
+
+tasks.named('check') {
+    dependsOn functionalTest
+}
+
+// keep the Maven coordinates of the previous versions: de.inetsoftware:jwebassembly-gradle
+publishing {
+    publications.withType(MavenPublication).configureEach {
+        if( name == 'pluginMaven' ) {
+            artifactId = 'jwebassembly-gradle'
+        }
     }
 }
